@@ -1,0 +1,125 @@
+{
+  "theme": "Light",
+  "archetype": "4 (Swiss & High-Contrast)",
+  "design_principles": [
+    "Fusion over Imitation: Mix command-center density with Swiss editorial typography.",
+    "Emotion First: The UI should feel objective, precise, and extremely fast.",
+    "Content is King: The email body and data are the heroes. Chrome is minimal and unobtrusive.",
+    "Zoom in: Financial analysis and RAG panels should highlight key metrics aggressively using monospace fonts.",
+    "Contrast over Shadow: Rely on 1px borders and stark background contrasts instead of soft drop-shadows."
+  ],
+  "typography": {
+    "headings": {
+      "font": "Outfit, sans-serif",
+      "weight": "font-bold",
+      "tracking": "tracking-tight"
+    },
+    "body": {
+      "font": "IBM Plex Sans, sans-serif",
+      "weight": "font-normal"
+    },
+    "monospace": {
+      "font": "JetBrains Mono, monospace",
+      "usage": "For financial data amounts, timestamps, AI confidence scores, and calendar times."
+    },
+    "hierarchy": {
+      "h1": "text-3xl sm:text-4xl (Max size for dashboard)",
+      "h2": "text-xl sm:text-2xl",
+      "h3": "text-lg font-medium",
+      "body": "text-sm",
+      "small_labels": "text-xs tracking-[0.2em] uppercase text-gray-500"
+    }
+  },
+  "colors": {
+    "background": {
+      "primary": "#FFFFFF",
+      "secondary": "#F9FAFB",
+      "ai_panel": "#F3F4F6",
+      "nav": "#0A0A0A"
+    },
+    "text": {
+      "primary": "#0A0A0A",
+      "secondary": "#52525B",
+      "tertiary": "#A1A1AA",
+      "inverse": "#FFFFFF"
+    },
+    "brand_accents": {
+      "primary_action": "#0A0A0A",
+      "ai_highlight": "#002FA7",
+      "alert": "#FF3B30",
+      "success": "#34C759"
+    },
+    "sentiment_flags": {
+      "positive": "bg-green-50 text-green-700 border border-green-200",
+      "negative": "bg-orange-50 text-orange-700 border border-orange-200",
+      "urgent": "bg-black text-white border border-black",
+      "neutral": "bg-gray-100 text-gray-700 border border-gray-200"
+    }
+  },
+  "spacing_and_layout": {
+    "philosophy": "The 'Control Room' Grid. Dense, organized, high-signal, zero clutter.",
+    "grid": "h-screen w-full flex overflow-hidden bg-white",
+    "sidebar_nav": "w-16 flex-shrink-0 bg-black flex flex-col items-center py-4 gap-6",
+    "sidebar_folders": "w-64 flex-shrink-0 bg-gray-50 border-r border-gray-200 p-4 flex flex-col",
+    "inbox_list": "w-80 flex-shrink-0 bg-white border-r border-gray-200 flex flex-col",
+    "reading_pane": "flex-1 min-w-0 bg-white overflow-y-auto relative",
+    "ai_tools_pane": "w-80 flex-shrink-0 bg-gray-50 border-l border-gray-200 flex flex-col hidden xl:flex",
+    "container_padding": "p-4 sm:p-6",
+    "borders": "Use sharp 1px solid #E5E7EB borders to delineate zones. No border-radius on major panes."
+  },
+  "components_strategy": {
+    "buttons": "Square or slightly rounded (rounded-sm). High contrast. No gradients. Hover state should invert or darken slightly.",
+    "inbox_list_item": "Padding p-3. Border-b border-gray-100. Hover:bg-gray-50. Include small 8px color-coded dot or chip for sentiment. Selected state gets a 2px black left border.",
+    "audio_player": "Minimalist playback bar embedded at the top of the reading pane. JetBrains Mono for time elapsed. Sharp square play/pause button.",
+    "mic_input": "Voice-to-text compose area uses a solid black circle with a white mic icon. When active, use a 1px red tracing border. No glowing soft pulses.",
+    "rag_chat": "Chat bubbles are flat rectangles. AI responses have a 1px left border of International Klein Blue (#002FA7).",
+    "financial_analysis": "Use plain tabular layouts or brutalist bar charts. Use monospace fonts for all currency and trend numbers.",
+    "calendar": "Dense tabular view. Striped rows. JetBrains Mono for times. Extracted meetings should have a stark 'Add to Calendar' sharp button.",
+    "compose_modal": "Fixed bottom-right corner or full-screen overlay. No shadows, just a 1px border and a solid dark backdrop."
+  },
+  "motion_and_interactions": {
+    "hover": "Instant or very fast (0.1s). Change background to secondary gray or text to brand accent. No floating or lifting animations.",
+    "focus": "focus:ring-2 focus:ring-black focus:outline-none focus:ring-offset-1",
+    "transitions": "Slide-in for AI agentic panel (ease-out 0.2s)."
+  },
+  "media": {
+    "avatars": [
+      {
+        "url": "https://images.unsplash.com/photo-1560250097-0b93528c311a?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjAzMjh8MHwxfHNlYXJjaHwxfHxwcm9mZXNzaW9uYWwlMjBoZWFkc2hvdHxlbnwwfHx8fDE3ODIxOTExMzF8MA&ixlib=rb-4.1.0&q=85",
+        "description": "Professional Headshot 1 - Male",
+        "category": "avatar"
+      },
+      {
+        "url": "https://images.unsplash.com/photo-1627161683077-e34782c24d81?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjAzMjh8MHwxfHNlYXJjaHwyfHxwcm9mZXNzaW9uYWwlMjBoZWFkc2hvdHxlbnwwfHx8fDE3ODIxOTExMzF8MA&ixlib=rb-4.1.0&q=85",
+        "description": "Professional Headshot 2 - Female",
+        "category": "avatar"
+      },
+      {
+        "url": "https://images.pexels.com/photos/31869537/pexels-photo-31869537.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+        "description": "Professional Headshot 3 - Dark background",
+        "category": "avatar"
+      }
+    ],
+    "logos": [
+      {
+        "url": "https://images.unsplash.com/photo-1597979732130-9d2ad18df38b?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NTYxOTJ8MHwxfHNlYXJjaHwzfHxjb21wYW55JTIwbG9nbyUyMHNpbXBsZXxlbnwwfHx8fDE3ODIxOTExMzF8MA&ixlib=rb-4.1.0&q=85",
+        "description": "Company / App Logo mark",
+        "category": "logo"
+      }
+    ]
+  },
+  "instructions_to_main_agent": [
+    "CRITICAL: All code must be written in Javascript (.js or .jsx). Do NOT use Typescript (.tsx).",
+    "Do NOT use 'Inter', 'Roboto', or 'Open Sans' for headings. Use 'Outfit' via Google Fonts.",
+    "Use 'IBM Plex Sans' for body and 'JetBrains Mono' for financial/time data.",
+    "Implement the layout as a 4/5-pane heavy dashboard (Sidebar Nav, Folders, Inbox List, Reading Pane, AI/RAG Panel).",
+    "Use Phosphor Icons (@phosphor-icons/react) for dense, professional iconography.",
+    "Ensure the 'Read in Audio' feature stands out with sharp contrast. A distinct playback bar.",
+    "For the Financial Analysis tab, use simple geometric HTML elements or Recharts with sharp linear edges, displaying extracted email amounts.",
+    "Integrate Shadcn components but strip away rounded corners (use rounded-none or rounded-sm max) to match the Brutalist/Swiss vibe.",
+    "Do not use purple or teal for AI! AI elements should be highlighted with International Klein Blue (#002FA7) or strict Black/White.",
+    "Add 'data-testid' to all interactive elements, buttons, tabs, and input fields.",
+    "The Compose Modal must have a clear, accessible Mic icon for voice input. If active, give it a sharp red border.",
+    "Ensure high contrast ratios across the application, especially inside the email reading view."
+  ]
+}
