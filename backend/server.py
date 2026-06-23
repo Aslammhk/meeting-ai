@@ -1,88 +1,613 @@
-from fastapi import FastAPI, APIRouter
+"""Lumen Mail — AI-powered Outlook-style email backend (FastAPI)."""
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, UploadFile, File, Form, Header, Response
+from fastapi.responses import StreamingResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 import os
-import logging
-from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
+import io
+import json
 import uuid
-from datetime import datetime, timezone
+import bcrypt
+import jwt as pyjwt
+import logging
+import re
+from pathlib import Path
+from pydantic import BaseModel, Field, EmailStr
+from typing import List, Optional, Any
+from datetime import datetime, timedelta, timezone
 
+from emergentintegrations.llm.chat import LlmChat, UserMessage
+from emergentintegrations.llm.openai import OpenAITextToSpeech, OpenAISpeechToText
 
 ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
+load_dotenv(ROOT_DIR / ".env")
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
+# -------------- Config --------------
+mongo_url = os.environ["MONGO_URL"]
 client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+db = client[os.environ["DB_NAME"]]
+JWT_SECRET = os.environ["JWT_SECRET"]
+JWT_ALG = "HS256"
+JWT_EXP_HOURS = 24 * 7
+EMERGENT_KEY = os.environ["EMERGENT_LLM_KEY"]
+LLM_PROVIDER = "anthropic"
+LLM_MODEL = "claude-sonnet-4-6"
 
-# Create the main app without a prefix
-app = FastAPI()
+app = FastAPI(title="Lumen Mail API")
+api = APIRouter(prefix="/api")
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("lumen")
 
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
+# -------------- Models --------------
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
 
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+class SignupIn(BaseModel):
+    email: EmailStr
+    password: str
+    name: str
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
 
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+
+class EmailDraft(BaseModel):
+    to_email: EmailStr
+    to_name: Optional[str] = ""
+    subject: str
+    body: str
+
+
+class ComposeFromVoiceIn(BaseModel):
+    transcript: str
+    instructions: Optional[str] = ""
+
+
+class FlagIn(BaseModel):
+    flagged: Optional[bool] = None
+    read: Optional[bool] = None
+    folder: Optional[str] = None
+
+
+class IdsIn(BaseModel):
+    email_ids: List[str]
+
+
+class AgenticReplyIn(BaseModel):
+    email_ids: List[str]
+    instructions: Optional[str] = "Reply professionally and concisely."
+
+
+class RagQueryIn(BaseModel):
+    query: str
+    email_ids: Optional[List[str]] = None
+
+
+class TTSIn(BaseModel):
+    text: str
+    voice: Optional[str] = "alloy"
+
+
+# -------------- Auth --------------
+def hash_pw(pw: str) -> str:
+    return bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()
+
+
+def verify_pw(pw: str, h: str) -> bool:
+    try:
+        return bcrypt.checkpw(pw.encode(), h.encode())
+    except Exception:
+        return False
+
+
+def make_token(uid: str) -> str:
+    payload = {"sub": uid, "exp": datetime.now(timezone.utc) + timedelta(hours=JWT_EXP_HOURS)}
+    return pyjwt.encode(payload, JWT_SECRET, algorithm=JWT_ALG)
+
+
+async def get_user(authorization: Optional[str] = Header(None)):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Missing token")
+    token = authorization.split(" ", 1)[1]
+    try:
+        payload = pyjwt.decode(token, JWT_SECRET, algorithms=[JWT_ALG])
+    except Exception:
+        raise HTTPException(401, "Invalid token")
+    user = await db.users.find_one({"id": payload["sub"]}, {"_id": 0, "password_hash": 0})
+    if not user:
+        raise HTTPException(401, "User not found")
+    return user
+
+
+# -------------- Seed demo emails --------------
+DEMO_EMAILS = [
+    {
+        "from_email": "sarah.chen@northwind.io", "from_name": "Sarah Chen",
+        "subject": "Q4 Revenue Review — Action items inside",
+        "body": "Hi,\n\nQuick recap of the Q4 review meeting. Revenue closed at $4.82M (+18% YoY). Customer churn dropped to 2.1%. We need to finalise the FY25 budget by Friday. Please review the attached projection sheet and send back comments before EOD Thursday.\n\nKey numbers:\n- New ARR: $1.24M\n- Net retention: 117%\n- CAC payback: 11 months\n\nLet me know if you want to sync.\n\nThanks,\nSarah",
+        "folder": "inbox",
+    },
+    {
+        "from_email": "ops@cloudprovider.com", "from_name": "Cloud Provider Ops",
+        "subject": "URGENT: Production outage detected in us-east-1",
+        "body": "We are detecting elevated 5xx error rates on your production cluster in us-east-1 starting 03:42 UTC. Database replicas appear to be lagging by 38s. Please acknowledge within 15 minutes. The incident channel is #inc-2841.",
+        "folder": "inbox",
+    },
+    {
+        "from_email": "amit.r@vendor-supply.co", "from_name": "Amit Raghav",
+        "subject": "Invoice #INV-20461 — Payment due Feb 28",
+        "body": "Hello,\n\nPlease find attached invoice INV-20461 for January services.\n\nTotal due: $12,480.00\nDue date: Feb 28, 2026\nTerms: Net-30\n\nPayment can be made via wire to the account on file. Let me know if you need anything else.\n\nBest,\nAmit",
+        "folder": "inbox",
+    },
+    {
+        "from_email": "emma.holt@designstudio.co", "from_name": "Emma Holt",
+        "subject": "Loved working with you — quick favour?",
+        "body": "Hey! Just wanted to say the launch went amazing. The team is over the moon. Would you be open to writing a short testimonial for our portfolio page? Even 2-3 sentences would help us hugely. No rush at all, whenever you have a free moment.\n\nThank you so much again!\nEmma",
+        "folder": "inbox",
+    },
+    {
+        "from_email": "calendar@meetings.app", "from_name": "Meeting Scheduler",
+        "subject": "Meeting request: Product roadmap review — Wed Feb 25, 2pm",
+        "body": "You have been invited to a meeting.\n\nTitle: Product Roadmap Review Q1\nWhen: Wednesday, February 25, 2026, 2:00 PM – 3:00 PM PST\nWhere: Zoom (link in invite)\nAttendees: you, daniel.k@company.com, priya.s@company.com\n\nAgenda: Review Q1 priorities, ship-dates for AI features, customer commitments.\n\nPlease accept or decline.",
+        "folder": "inbox",
+    },
+    {
+        "from_email": "billing@stripe.com", "from_name": "Stripe Billing",
+        "subject": "Your February invoice is ready — $2,899.00",
+        "body": "Your February 2026 Stripe invoice is now available.\n\nInvoice total: $2,899.00\nProcessing volume: $384,720\nTransaction count: 1,842\n\nAutomatic payment will be debited on March 1.",
+        "folder": "inbox",
+    },
+    {
+        "from_email": "no-reply@careers.bigtech.com", "from_name": "BigTech Careers",
+        "subject": "Your application status",
+        "body": "Thank you for applying to BigTech. After careful consideration we have decided to move forward with other candidates at this time. We wish you the best of luck.",
+        "folder": "inbox",
+    },
+    {
+        "from_email": "daniel.k@company.com", "from_name": "Daniel Kim",
+        "subject": "Coffee on Friday?",
+        "body": "Hey — want to grab coffee Friday 10am at the usual place? Want to brainstorm the new onboarding flow with you. Let me know!",
+        "folder": "inbox",
+    },
+    {
+        "from_email": "research@marketwatch.co", "from_name": "Market Watch Weekly",
+        "subject": "AI sector up 4.2% — weekly digest",
+        "body": "This week in the AI sector:\n\n- NVDA +6.1% on data center demand\n- MSFT +3.4% post-Copilot adoption update\n- GOOGL +2.9% Gemini 3.1 launch\n- META -1.2% ad slowdown\n\nSector outlook remains bullish with expected $84B in infrastructure spend in H1.",
+        "folder": "inbox",
+    },
+    {
+        "from_email": "support@angryuser.io", "from_name": "Frustrated Customer",
+        "subject": "This is unacceptable — I want a refund NOW",
+        "body": "I have been waiting 4 days for a response. Your product has been down twice this week and I am losing customers. If I do not get a refund within 24 hours I am disputing the charge and writing about this publicly. This is the worst service I have ever experienced.",
+        "folder": "inbox",
+    },
+    {
+        "from_email": "priya.s@company.com", "from_name": "Priya Sharma",
+        "subject": "Design tokens v2 shipped",
+        "body": "Quick FYI — design tokens v2 is now on main. New spacing scale, semantic color tokens, and JetBrains Mono added for code/numbers. Migration guide in /docs/design/tokens.md. Ping me with any breakages.",
+        "folder": "inbox",
+    },
+    {
+        "from_email": "invest@finadvise.com", "from_name": "Fin Advise",
+        "subject": "Portfolio rebalance recommendation — Feb 2026",
+        "body": "Based on your risk profile we recommend rebalancing your portfolio.\n\nCurrent allocation:\n- Equities: 72%\n- Fixed income: 18%\n- Cash: 10%\n\nRecommended:\n- Equities: 65%\n- Fixed income: 25%\n- Cash: 10%\n\nEstimated additional yield: +1.4% annualised. Expected drawdown reduced by ~9%.",
+        "folder": "inbox",
+    },
+]
+
+
+async def seed_emails(user_id: str):
+    docs = []
+    base_time = datetime.now(timezone.utc)
+    for i, e in enumerate(DEMO_EMAILS):
+        docs.append({
+            "id": str(uuid.uuid4()),
+            "user_id": user_id,
+            "from_email": e["from_email"],
+            "from_name": e["from_name"],
+            "to_email": "",
+            "to_name": "",
+            "subject": e["subject"],
+            "body": e["body"],
+            "folder": e["folder"],
+            "read": False,
+            "flagged": False,
+            "sentiment": None,
+            "urgency": None,
+            "category": None,
+            "ai_summary": None,
+            "received_at": (base_time - timedelta(hours=i * 3)).isoformat(),
+            "sent_at": None,
+            "attachments": [],
+        })
+    await db.emails.insert_many(docs)
+
+
+# -------------- LLM helpers --------------
+def llm_chat(system: str, session_id: Optional[str] = None) -> LlmChat:
+    chat = LlmChat(
+        api_key=EMERGENT_KEY,
+        session_id=session_id or str(uuid.uuid4()),
+        system_message=system,
+    ).with_model(LLM_PROVIDER, LLM_MODEL)
+    return chat
+
+
+async def llm_complete(system: str, prompt: str, session_id: Optional[str] = None) -> str:
+    chat = llm_chat(system, session_id)
+    resp = await chat.send_message(UserMessage(text=prompt))
+    return resp if isinstance(resp, str) else str(resp)
+
+
+def extract_json(text: str) -> Any:
+    m = re.search(r"\{[\s\S]*\}|\[[\s\S]*\]", text)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(0))
+    except Exception:
+        return None
+
+
+# -------------- Auth routes --------------
+@api.post("/auth/signup")
+async def signup(data: SignupIn):
+    existing = await db.users.find_one({"email": data.email.lower()})
+    if existing:
+        raise HTTPException(400, "Email already registered")
+    uid = str(uuid.uuid4())
+    user = {
+        "id": uid,
+        "email": data.email.lower(),
+        "name": data.name,
+        "password_hash": hash_pw(data.password),
+        "created_at": now_iso(),
+    }
+    await db.users.insert_one(user)
+    await seed_emails(uid)
+    return {
+        "token": make_token(uid),
+        "user": {"id": uid, "email": user["email"], "name": user["name"]},
+    }
+
+
+@api.post("/auth/login")
+async def login(data: LoginIn):
+    u = await db.users.find_one({"email": data.email.lower()})
+    if not u or not verify_pw(data.password, u["password_hash"]):
+        raise HTTPException(401, "Invalid credentials")
+    return {
+        "token": make_token(u["id"]),
+        "user": {"id": u["id"], "email": u["email"], "name": u["name"]},
+    }
+
+
+@api.get("/auth/me")
+async def me(user=Depends(get_user)):
+    return user
+
+
+# -------------- Email routes --------------
+@api.get("/emails")
+async def list_emails(folder: str = "inbox", search: Optional[str] = None, user=Depends(get_user)):
+    q: dict = {"user_id": user["id"], "folder": folder}
+    if search:
+        rx = {"$regex": re.escape(search), "$options": "i"}
+        q["$or"] = [{"subject": rx}, {"body": rx}, {"from_name": rx}, {"from_email": rx}]
+    cur = db.emails.find(q, {"_id": 0}).sort("received_at", -1).limit(200)
+    items = await cur.to_list(200)
+    return items
+
+
+@api.get("/emails/{eid}")
+async def get_email(eid: str, user=Depends(get_user)):
+    e = await db.emails.find_one({"id": eid, "user_id": user["id"]}, {"_id": 0})
+    if not e:
+        raise HTTPException(404, "Not found")
+    if not e.get("read"):
+        await db.emails.update_one({"id": eid}, {"$set": {"read": True}})
+        e["read"] = True
+    return e
+
+
+@api.patch("/emails/{eid}")
+async def patch_email(eid: str, data: FlagIn, user=Depends(get_user)):
+    upd = {k: v for k, v in data.model_dump(exclude_none=True).items()}
+    if not upd:
+        return {"ok": True}
+    await db.emails.update_one({"id": eid, "user_id": user["id"]}, {"$set": upd})
+    e = await db.emails.find_one({"id": eid, "user_id": user["id"]}, {"_id": 0})
+    return e
+
+
+@api.post("/emails/send")
+async def send_email(d: EmailDraft, user=Depends(get_user)):
+    doc = {
+        "id": str(uuid.uuid4()),
+        "user_id": user["id"],
+        "from_email": user["email"],
+        "from_name": user["name"],
+        "to_email": d.to_email,
+        "to_name": d.to_name,
+        "subject": d.subject,
+        "body": d.body,
+        "folder": "sent",
+        "read": True,
+        "flagged": False,
+        "sent_at": now_iso(),
+        "received_at": now_iso(),
+        "attachments": [],
+        "sentiment": None,
+        "urgency": None,
+        "category": None,
+        "ai_summary": None,
+    }
+    await db.emails.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+
+# -------------- AI: Triage / sentiment --------------
+TRIAGE_SYSTEM = (
+    "You are an email triage classifier. For each email, return a strict JSON object with keys: "
+    "sentiment (one of positive, negative, neutral), urgency (one of urgent, normal, low), "
+    "category (one of work, finance, personal, calendar, customer, marketing, system), "
+    "summary (one sentence). Output ONLY the JSON object. No prose."
+)
+
+
+@api.post("/emails/{eid}/triage")
+async def triage_email(eid: str, user=Depends(get_user)):
+    e = await db.emails.find_one({"id": eid, "user_id": user["id"]}, {"_id": 0})
+    if not e:
+        raise HTTPException(404, "Not found")
+    prompt = f"From: {e['from_name']} <{e['from_email']}>\nSubject: {e['subject']}\nBody:\n{e['body']}"
+    raw = await llm_complete(TRIAGE_SYSTEM, prompt)
+    data = extract_json(raw) or {}
+    upd = {
+        "sentiment": data.get("sentiment", "neutral"),
+        "urgency": data.get("urgency", "normal"),
+        "category": data.get("category", "work"),
+        "ai_summary": data.get("summary", ""),
+    }
+    await db.emails.update_one({"id": eid}, {"$set": upd})
+    return {**e, **upd}
+
+
+@api.post("/emails/triage-all")
+async def triage_all(user=Depends(get_user)):
+    """Triage all un-triaged inbox emails (best-effort, sequential to keep simple)."""
+    cur = db.emails.find({"user_id": user["id"], "folder": "inbox", "sentiment": None}, {"_id": 0}).limit(20)
+    items = await cur.to_list(20)
+    results = []
+    for e in items:
+        prompt = f"From: {e['from_name']} <{e['from_email']}>\nSubject: {e['subject']}\nBody:\n{e['body']}"
+        try:
+            raw = await llm_complete(TRIAGE_SYSTEM, prompt)
+            data = extract_json(raw) or {}
+            upd = {
+                "sentiment": data.get("sentiment", "neutral"),
+                "urgency": data.get("urgency", "normal"),
+                "category": data.get("category", "work"),
+                "ai_summary": data.get("summary", ""),
+            }
+            await db.emails.update_one({"id": e["id"]}, {"$set": upd})
+            results.append({"id": e["id"], **upd})
+        except Exception as ex:
+            log.error("triage failed for %s: %s", e["id"], ex)
+    return {"triaged": len(results), "results": results}
+
+
+# -------------- AI: Summarize a group --------------
+@api.post("/ai/summarize")
+async def summarize_group(d: IdsIn, user=Depends(get_user)):
+    if not d.email_ids:
+        raise HTTPException(400, "email_ids required")
+    cur = db.emails.find({"user_id": user["id"], "id": {"$in": d.email_ids}}, {"_id": 0})
+    items = await cur.to_list(200)
+    if not items:
+        raise HTTPException(404, "No emails")
+    digest = "\n\n---\n\n".join(
+        f"From: {e['from_name']} <{e['from_email']}>\nSubject: {e['subject']}\n{e['body']}" for e in items
+    )
+    sys = (
+        "You are an executive assistant. Summarize a group of emails into a crisp briefing with: "
+        "(1) Overall theme in one sentence. (2) Bulleted key points (max 6). (3) Action items with owner. "
+        "(4) Risks/alerts. Use plain markdown, no preamble."
+    )
+    text = await llm_complete(sys, digest)
+    return {"summary": text, "count": len(items)}
+
+
+# -------------- AI: Agentic reply --------------
+@api.post("/ai/agentic-reply")
+async def agentic_reply(d: AgenticReplyIn, user=Depends(get_user)):
+    cur = db.emails.find({"user_id": user["id"], "id": {"$in": d.email_ids}}, {"_id": 0})
+    items = await cur.to_list(200)
+    if not items:
+        raise HTTPException(404, "No emails")
+    sys = (
+        "You are an AI assistant drafting reply emails on behalf of the user. For EACH input email, produce a tailored reply. "
+        "First perform sentiment analysis (positive/negative/neutral) and adapt tone accordingly: empathetic for negative, "
+        "warm for positive, professional for neutral. Use prior emails as context (RAG). "
+        f"User name: {user['name']}. Extra instructions: {d.instructions or 'none'}. "
+        "Return STRICT JSON array. Each item: {email_id, to_email, to_name, subject, sentiment_detected, draft_reply}. "
+        "Output only JSON, no prose."
+    )
+    payload = json.dumps([
+        {"email_id": e["id"], "from_email": e["from_email"], "from_name": e["from_name"],
+         "subject": e["subject"], "body": e["body"]}
+        for e in items
+    ])
+    raw = await llm_complete(sys, f"Draft replies for these emails:\n{payload}")
+    arr = extract_json(raw) or []
+    return {"replies": arr if isinstance(arr, list) else []}
+
+
+# -------------- AI: RAG over emails --------------
+def _score(text: str, query: str) -> float:
+    """Simple keyword/BM25-lite scoring for in-memory retrieval."""
+    text_l = text.lower()
+    score = 0.0
+    for tok in re.findall(r"\w+", query.lower()):
+        if len(tok) < 3:
+            continue
+        score += text_l.count(tok)
+    return score
+
+
+@api.post("/ai/rag")
+async def rag_query(d: RagQueryIn, user=Depends(get_user)):
+    q: dict = {"user_id": user["id"]}
+    if d.email_ids:
+        q["id"] = {"$in": d.email_ids}
+    cur = db.emails.find(q, {"_id": 0}).limit(500)
+    pool = await cur.to_list(500)
+    scored = []
+    for e in pool:
+        text = f"{e['from_name']} {e['subject']} {e['body']}"
+        s = _score(text, d.query)
+        if s > 0:
+            scored.append((s, e))
+    scored.sort(key=lambda x: -x[0])
+    top = [e for _, e in scored[:6]]
+    if not top:
+        return {"answer": "I could not find any emails matching your question.", "sources": []}
+    context = "\n\n---\n\n".join(
+        f"[Email {i+1}] id={e['id']} from={e['from_name']} <{e['from_email']}> subject={e['subject']}\n{e['body']}"
+        for i, e in enumerate(top)
+    )
+    sys = (
+        "You are a RAG assistant. Use ONLY the provided email context to answer. Cite sources as [Email N]. "
+        "If unsure, say so. Keep the answer crisp."
+    )
+    answer = await llm_complete(sys, f"Question: {d.query}\n\nContext:\n{context}")
+    return {
+        "answer": answer,
+        "sources": [{"id": e["id"], "subject": e["subject"], "from": e["from_name"]} for e in top],
+    }
+
+
+# -------------- AI: Calendar extraction --------------
+CAL_SYSTEM = (
+    "You extract calendar events from emails. Return STRICT JSON array. Each item: "
+    "{title, start_iso, end_iso, attendees:[], location, source_email_id}. "
+    "Only include emails that clearly contain a meeting/event. start_iso/end_iso must be ISO8601 with timezone. "
+    "If only a date is given, assume 9:00 AM duration 60 min. Output only JSON."
+)
+
+
+@api.post("/calendar/extract")
+async def calendar_extract(user=Depends(get_user)):
+    cur = db.emails.find({"user_id": user["id"], "folder": "inbox"}, {"_id": 0}).limit(100)
+    items = await cur.to_list(100)
+    payload = json.dumps([
+        {"id": e["id"], "subject": e["subject"], "body": e["body"], "received_at": e["received_at"]}
+        for e in items
+    ])
+    raw = await llm_complete(CAL_SYSTEM, f"Today is {now_iso()}.\nEmails:\n{payload}")
+    arr = extract_json(raw) or []
+    events = arr if isinstance(arr, list) else []
+    # persist
+    if events:
+        await db.calendar_events.delete_many({"user_id": user["id"], "auto": True})
+        for ev in events:
+            ev["id"] = str(uuid.uuid4())
+            ev["user_id"] = user["id"]
+            ev["auto"] = True
+        await db.calendar_events.insert_many([dict(e) for e in events])
+    return {"events": events}
+
+
+@api.get("/calendar/events")
+async def list_events(user=Depends(get_user)):
+    cur = db.calendar_events.find({"user_id": user["id"]}, {"_id": 0}).sort("start_iso", 1)
+    items = await cur.to_list(500)
+    return items
+
+
+# -------------- AI: Financial analysis --------------
+FIN_SYSTEM = (
+    "You are a finance analyst. From the provided emails, extract any monetary figures, invoices, payments, revenue, "
+    "expenses, portfolio metrics. Return STRICT JSON with: "
+    "{total_invoiced_due, currency, line_items:[{label, amount, currency, due_date, source_email_id, category}], "
+    "summary, alerts:[]} . Output only JSON."
+)
+
+
+@api.post("/financial/analyze")
+async def financial_analyze(user=Depends(get_user)):
+    cur = db.emails.find({"user_id": user["id"]}, {"_id": 0}).limit(200)
+    items = await cur.to_list(200)
+    payload = json.dumps([
+        {"id": e["id"], "subject": e["subject"], "from": e["from_name"], "body": e["body"]}
+        for e in items
+    ])
+    raw = await llm_complete(FIN_SYSTEM, f"Emails:\n{payload}")
+    data = extract_json(raw) or {}
+    return data
+
+
+# -------------- TTS --------------
+@api.post("/tts")
+async def tts(d: TTSIn, user=Depends(get_user)):
+    text = d.text[:4000]
+    speaker = OpenAITextToSpeech(api_key=EMERGENT_KEY)
+    audio_bytes = await speaker.generate_speech(text=text, model="tts-1", voice=d.voice or "alloy")
+    return Response(content=audio_bytes, media_type="audio/mpeg")
+
+
+# -------------- STT (voice -> text) --------------
+@api.post("/stt")
+async def stt(audio: UploadFile = File(...), user=Depends(get_user)):
+    raw = await audio.read()
+    bio = io.BytesIO(raw)
+    bio.name = audio.filename or "audio.webm"
+    stt_engine = OpenAISpeechToText(api_key=EMERGENT_KEY)
+    resp = await stt_engine.transcribe(file=bio, model="whisper-1", response_format="json")
+    text = getattr(resp, "text", None) or (resp.get("text") if isinstance(resp, dict) else str(resp))
+    return {"text": text}
+
+
+# -------------- Voice → draft email --------------
+DRAFT_SYSTEM = (
+    "Convert a spoken instruction into a structured email. Return STRICT JSON: "
+    "{to_email, to_name, subject, body}. If the speaker doesn't name a recipient, set to_email to an empty string. "
+    "Output only JSON."
+)
+
+
+@api.post("/voice/draft")
+async def voice_draft(d: ComposeFromVoiceIn, user=Depends(get_user)):
+    raw = await llm_complete(DRAFT_SYSTEM, f"Instruction:\n{d.transcript}\n\nNotes: {d.instructions or ''}")
+    data = extract_json(raw) or {}
+    return {
+        "to_email": data.get("to_email", ""),
+        "to_name": data.get("to_name", ""),
+        "subject": data.get("subject", "(no subject)"),
+        "body": data.get("body", d.transcript),
+    }
+
+
+# -------------- Health --------------
+@api.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"service": "Lumen Mail API", "ok": True}
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
-    
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-    
-    return status_checks
-
-# Include the router in the main app
-app.include_router(api_router)
-
+app.include_router(api)
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
