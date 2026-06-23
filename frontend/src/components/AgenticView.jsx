@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useState, useRef } from "react";
 import { api } from "../lib/api";
+import { streamSSE } from "../lib/sse";
 import { Button } from "./ui/button";
-import { Sparkles, FileText, Loader2, Copy } from "lucide-react";
+import { Sparkles, FileText, Loader2, Copy, StopCircle } from "lucide-react";
 import { toast } from "sonner";
 
 export default function AgenticView({ selectedIds, emails }) {
@@ -9,7 +10,8 @@ export default function AgenticView({ selectedIds, emails }) {
   const [loading, setLoading] = useState(false);
   const [summarizing, setSummarizing] = useState(false);
   const [replies, setReplies] = useState([]);
-  const [summary, setSummary] = useState(null);
+  const [summary, setSummary] = useState("");
+  const abortRef = useRef(null);
 
   const ids = selectedIds;
   const selectedEmails = emails.filter(e => ids.includes(e.id));
@@ -25,15 +27,20 @@ export default function AgenticView({ selectedIds, emails }) {
     finally { setLoading(false); }
   };
 
-  const summarize = async () => {
+  const summarize = () => {
     if (ids.length === 0) { toast.error("Select at least one email"); return; }
-    setSummarizing(true); setSummary(null);
-    try {
-      const r = await api.post("/ai/summarize", { email_ids: ids });
-      setSummary(r.data.summary);
-    } catch (e) { toast.error("Summarize failed"); }
-    finally { setSummarizing(false); }
+    setSummarizing(true); setSummary("");
+    abortRef.current = streamSSE(
+      "/ai/summarize/stream",
+      { email_ids: ids },
+      {
+        onDelta: (t) => setSummary((p) => p + t),
+        onDone: () => setSummarizing(false),
+        onError: (e) => { toast.error("Summarize failed: " + e.message); setSummarizing(false); },
+      },
+    );
   };
+  const stopSummary = () => { abortRef.current && abortRef.current(); setSummarizing(false); };
 
   const copy = (txt) => { navigator.clipboard.writeText(txt); toast.success("Copied"); };
 
@@ -52,8 +59,8 @@ export default function AgenticView({ selectedIds, emails }) {
           <div className="flex items-center justify-between mb-3">
             <div className="text-[10px] tracking-wider-xs uppercase text-zinc-500">Selected · {ids.length}</div>
             <div className="flex gap-2">
-              <Button data-testid="bulk-summarize-btn" onClick={summarize} disabled={summarizing || ids.length === 0} variant="outline" className="rounded-none border-black flex items-center gap-2">
-                {summarizing ? <Loader2 size={14} className="animate-spin" /> : <FileText size={14} />} Summarize
+              <Button data-testid="bulk-summarize-btn" onClick={summarizing ? stopSummary : summarize} disabled={ids.length === 0 && !summarizing} variant="outline" className="rounded-none border-black flex items-center gap-2">
+                {summarizing ? <StopCircle size={14} /> : <FileText size={14} />} {summarizing ? "Stop" : "Summarize"}
               </Button>
               <Button data-testid="bulk-reply-btn" onClick={generate} disabled={loading || ids.length === 0} className="rounded-none bg-black hover:bg-zinc-800 text-white flex items-center gap-2">
                 {loading ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />} Draft replies
@@ -83,13 +90,13 @@ export default function AgenticView({ selectedIds, emails }) {
           />
         </div>
 
-        {summary && (
+        {(summary || summarizing) && (
           <div className="border border-gray-200">
             <div className="border-b border-gray-200 px-4 py-2 text-[10px] tracking-wider-xs uppercase text-zinc-500 flex items-center justify-between">
-              <span>Executive summary</span>
-              <button onClick={() => copy(summary)} className="hover:text-black" data-testid="copy-summary"><Copy size={12} /></button>
+              <span className="flex items-center gap-2">Executive summary {summarizing && <Loader2 size={10} className="animate-spin" />}</span>
+              {summary && <button onClick={() => copy(summary)} className="hover:text-black" data-testid="copy-summary"><Copy size={12} /></button>}
             </div>
-            <div className="p-4 text-sm whitespace-pre-wrap font-body">{summary}</div>
+            <div className="p-4 text-sm whitespace-pre-wrap font-body min-h-[2rem]">{summary}<span className={summarizing ? "inline-block w-2 h-4 bg-black align-middle animate-pulse ml-0.5" : "hidden"} /></div>
           </div>
         )}
 

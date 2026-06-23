@@ -8,6 +8,7 @@ import os
 import io
 import json
 import uuid
+import asyncio
 import bcrypt
 import jwt as pyjwt
 import logging
@@ -17,8 +18,9 @@ from pydantic import BaseModel, Field, EmailStr
 from typing import List, Optional, Any
 from datetime import datetime, timedelta, timezone
 
-from emergentintegrations.llm.chat import LlmChat, UserMessage
+from emergentintegrations.llm.chat import LlmChat, UserMessage, TextDelta, StreamDone
 from emergentintegrations.llm.openai import OpenAITextToSpeech, OpenAISpeechToText
+import gmail_service
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
@@ -90,6 +92,15 @@ class RagQueryIn(BaseModel):
 class TTSIn(BaseModel):
     text: str
     voice: Optional[str] = "alloy"
+
+
+class GmailConnectIn(BaseModel):
+    email: EmailStr
+    app_password: str
+
+
+class GmailSyncIn(BaseModel):
+    limit: int = 30
 
 
 # -------------- Auth --------------
@@ -326,10 +337,24 @@ async def patch_email(eid: str, data: FlagIn, user=Depends(get_user)):
 
 @api.post("/emails/send")
 async def send_email(d: EmailDraft, user=Depends(get_user)):
+    # If user has connected a Gmail account, send via SMTP
+    gmail_acct = await db.gmail_accounts.find_one({"user_id": user["id"]}, {"_id": 0})
+    smtp_status = "local_only"
+    if gmail_acct:
+        try:
+            await asyncio.to_thread(
+                gmail_service.send_via_smtp,
+                gmail_acct["email"], gmail_acct["app_password"],
+                d.to_email, d.subject, d.body, user["name"],
+            )
+            smtp_status = "sent_via_gmail"
+        except Exception as e:
+            log.error("SMTP send failed: %s", e)
+            smtp_status = f"smtp_error: {str(e)[:120]}"
     doc = {
         "id": str(uuid.uuid4()),
         "user_id": user["id"],
-        "from_email": user["email"],
+        "from_email": (gmail_acct["email"] if gmail_acct else user["email"]),
         "from_name": user["name"],
         "to_email": d.to_email,
         "to_name": d.to_name,
@@ -345,6 +370,7 @@ async def send_email(d: EmailDraft, user=Depends(get_user)):
         "urgency": None,
         "category": None,
         "ai_summary": None,
+        "smtp_status": smtp_status,
     }
     await db.emails.insert_one(doc)
     doc.pop("_id", None)
@@ -380,25 +406,30 @@ async def triage_email(eid: str, user=Depends(get_user)):
 
 @api.post("/emails/triage-all")
 async def triage_all(user=Depends(get_user)):
-    """Triage all un-triaged inbox emails (best-effort, sequential to keep simple)."""
-    cur = db.emails.find({"user_id": user["id"], "folder": "inbox", "sentiment": None}, {"_id": 0}).limit(20)
-    items = await cur.to_list(20)
-    results = []
-    for e in items:
-        prompt = f"From: {e['from_name']} <{e['from_email']}>\nSubject: {e['subject']}\nBody:\n{e['body']}"
-        try:
-            raw = await llm_complete(TRIAGE_SYSTEM, prompt)
-            data = extract_json(raw) or {}
-            upd = {
-                "sentiment": data.get("sentiment", "neutral"),
-                "urgency": data.get("urgency", "normal"),
-                "category": data.get("category", "work"),
-                "ai_summary": data.get("summary", ""),
-            }
-            await db.emails.update_one({"id": e["id"]}, {"$set": upd})
-            results.append({"id": e["id"], **upd})
-        except Exception as ex:
-            log.error("triage failed for %s: %s", e["id"], ex)
+    """Triage all un-triaged inbox emails (concurrent, capped at 5 parallel calls)."""
+    cur = db.emails.find({"user_id": user["id"], "folder": "inbox", "sentiment": None}, {"_id": 0}).limit(40)
+    items = await cur.to_list(40)
+    sem = asyncio.Semaphore(5)
+
+    async def _one(e):
+        async with sem:
+            prompt = f"From: {e['from_name']} <{e['from_email']}>\nSubject: {e['subject']}\nBody:\n{e['body']}"
+            try:
+                raw = await llm_complete(TRIAGE_SYSTEM, prompt)
+                data = extract_json(raw) or {}
+                upd = {
+                    "sentiment": data.get("sentiment", "neutral"),
+                    "urgency": data.get("urgency", "normal"),
+                    "category": data.get("category", "work"),
+                    "ai_summary": data.get("summary", ""),
+                }
+                await db.emails.update_one({"id": e["id"]}, {"$set": upd})
+                return {"id": e["id"], **upd}
+            except Exception as ex:
+                log.error("triage failed for %s: %s", e["id"], ex)
+                return None
+
+    results = [r for r in await asyncio.gather(*[_one(e) for e in items]) if r]
     return {"triaged": len(results), "results": results}
 
 
@@ -469,7 +500,8 @@ async def rag_query(d: RagQueryIn, user=Depends(get_user)):
     pool = await cur.to_list(500)
     scored = []
     for e in pool:
-        text = f"{e['from_name']} {e['subject']} {e['body']}"
+        attach_text = " ".join((a.get("extracted_text", "") or "") for a in (e.get("attachments") or []))
+        text = f"{e['from_name']} {e['subject']} {e['body']} {attach_text}"
         s = _score(text, d.query)
         if s > 0:
             scored.append((s, e))
@@ -477,12 +509,19 @@ async def rag_query(d: RagQueryIn, user=Depends(get_user)):
     top = [e for _, e in scored[:6]]
     if not top:
         return {"answer": "I could not find any emails matching your question.", "sources": []}
-    context = "\n\n---\n\n".join(
-        f"[Email {i+1}] id={e['id']} from={e['from_name']} <{e['from_email']}> subject={e['subject']}\n{e['body']}"
-        for i, e in enumerate(top)
-    )
+    context_parts = []
+    for i, e in enumerate(top):
+        attach_summary = ""
+        for a in (e.get("attachments") or []):
+            txt = (a.get("extracted_text") or "").strip()
+            if txt:
+                attach_summary += f"\n[Attachment {a.get('filename')}]:\n{txt[:3000]}"
+        context_parts.append(
+            f"[Email {i+1}] id={e['id']} from={e['from_name']} <{e['from_email']}> subject={e['subject']}\n{e['body']}{attach_summary}"
+        )
+    context = "\n\n---\n\n".join(context_parts)
     sys = (
-        "You are a RAG assistant. Use ONLY the provided email context to answer. Cite sources as [Email N]. "
+        "You are a RAG assistant. Use ONLY the provided email + attachment context to answer. Cite sources as [Email N]. "
         "If unsure, say so. Keep the answer crisp."
     )
     answer = await llm_complete(sys, f"Question: {d.query}\n\nContext:\n{context}")
@@ -490,6 +529,91 @@ async def rag_query(d: RagQueryIn, user=Depends(get_user)):
         "answer": answer,
         "sources": [{"id": e["id"], "subject": e["subject"], "from": e["from_name"]} for e in top],
     }
+
+
+# -------------- AI: Streaming RAG --------------
+async def _sse_stream(system: str, prompt: str, meta: Optional[dict] = None):
+    """Server-Sent Events generator: streams TextDelta tokens, ends with metadata."""
+    chat = llm_chat(system)
+    if meta:
+        yield f"event: meta\ndata: {json.dumps(meta)}\n\n"
+    try:
+        async for ev in chat.stream_message(UserMessage(text=prompt)):
+            if isinstance(ev, TextDelta):
+                yield f"data: {json.dumps({'delta': ev.content})}\n\n"
+            elif isinstance(ev, StreamDone):
+                break
+    except Exception as e:
+        yield f"event: error\ndata: {json.dumps({'message': str(e)})}\n\n"
+    yield "event: done\ndata: {}\n\n"
+
+
+@api.post("/ai/rag/stream")
+async def rag_stream(d: RagQueryIn, user=Depends(get_user)):
+    q: dict = {"user_id": user["id"]}
+    if d.email_ids:
+        q["id"] = {"$in": d.email_ids}
+    cur = db.emails.find(q, {"_id": 0}).limit(500)
+    pool = await cur.to_list(500)
+    scored = []
+    for e in pool:
+        attach_text = " ".join((a.get("extracted_text", "") or "") for a in (e.get("attachments") or []))
+        text = f"{e['from_name']} {e['subject']} {e['body']} {attach_text}"
+        s = _score(text, d.query)
+        if s > 0:
+            scored.append((s, e))
+    scored.sort(key=lambda x: -x[0])
+    top = [e for _, e in scored[:6]]
+    if not top:
+        async def empty():
+            yield f"data: {json.dumps({'delta': 'I could not find any emails matching your question.'})}\n\n"
+            yield "event: done\ndata: {}\n\n"
+        return StreamingResponse(empty(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    context_parts = []
+    for i, e in enumerate(top):
+        attach_summary = ""
+        for a in (e.get("attachments") or []):
+            txt = (a.get("extracted_text") or "").strip()
+            if txt:
+                attach_summary += f"\n[Attachment {a.get('filename')}]:\n{txt[:3000]}"
+        context_parts.append(
+            f"[Email {i+1}] id={e['id']} from={e['from_name']} <{e['from_email']}> subject={e['subject']}\n{e['body']}{attach_summary}"
+        )
+    context = "\n\n---\n\n".join(context_parts)
+    sys = (
+        "You are a RAG assistant. Use ONLY the provided email + attachment context to answer. Cite sources as [Email N]. "
+        "If unsure, say so. Keep the answer crisp."
+    )
+    sources = [{"id": e["id"], "subject": e["subject"], "from": e["from_name"]} for e in top]
+    return StreamingResponse(
+        _sse_stream(sys, f"Question: {d.query}\n\nContext:\n{context}", meta={"sources": sources}),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@api.post("/ai/summarize/stream")
+async def summarize_stream(d: IdsIn, user=Depends(get_user)):
+    if not d.email_ids:
+        raise HTTPException(400, "email_ids required")
+    cur = db.emails.find({"user_id": user["id"], "id": {"$in": d.email_ids}}, {"_id": 0})
+    items = await cur.to_list(200)
+    if not items:
+        raise HTTPException(404, "No emails")
+    digest = "\n\n---\n\n".join(
+        f"From: {e['from_name']} <{e['from_email']}>\nSubject: {e['subject']}\n{e['body']}" for e in items
+    )
+    sys = (
+        "You are an executive assistant. Summarize a group of emails into a crisp briefing with: "
+        "(1) Overall theme in one sentence. (2) Bulleted key points (max 6). (3) Action items with owner. "
+        "(4) Risks/alerts. Use plain markdown, no preamble."
+    )
+    return StreamingResponse(
+        _sse_stream(sys, digest, meta={"count": len(items)}),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 # -------------- AI: Calendar extraction --------------
@@ -512,14 +636,33 @@ async def calendar_extract(user=Depends(get_user)):
     raw = await llm_complete(CAL_SYSTEM, f"Today is {now_iso()}.\nEmails:\n{payload}")
     arr = extract_json(raw) or []
     events = arr if isinstance(arr, list) else []
-    # persist
-    if events:
-        await db.calendar_events.delete_many({"user_id": user["id"], "auto": True})
-        for ev in events:
-            ev["id"] = str(uuid.uuid4())
-            ev["user_id"] = user["id"]
-            ev["auto"] = True
-        await db.calendar_events.insert_many([dict(e) for e in events])
+    # Upsert by source_email_id to preserve manual edits & avoid duplicates on re-run
+    for ev in events:
+        src = ev.get("source_email_id")
+        upd = {**ev, "user_id": user["id"], "auto": True}
+        if src:
+            existing = await db.calendar_events.find_one({"user_id": user["id"], "source_email_id": src})
+            if existing:
+                # preserve id and any user-edited fields (location/attendees if non-empty)
+                upd["id"] = existing["id"]
+                # don't overwrite manual edits flag if present
+                if existing.get("manually_edited"):
+                    upd["title"] = existing.get("title", upd.get("title"))
+                    upd["start_iso"] = existing.get("start_iso", upd.get("start_iso"))
+                    upd["end_iso"] = existing.get("end_iso", upd.get("end_iso"))
+                await db.calendar_events.update_one(
+                    {"user_id": user["id"], "source_email_id": src},
+                    {"$set": upd},
+                )
+                ev["id"] = existing["id"]
+            else:
+                upd["id"] = str(uuid.uuid4())
+                await db.calendar_events.insert_one(upd)
+                ev["id"] = upd["id"]
+        else:
+            upd["id"] = str(uuid.uuid4())
+            await db.calendar_events.insert_one(upd)
+            ev["id"] = upd["id"]
     return {"events": events}
 
 
@@ -591,6 +734,142 @@ async def voice_draft(d: ComposeFromVoiceIn, user=Depends(get_user)):
         "subject": data.get("subject", "(no subject)"),
         "body": data.get("body", d.transcript),
     }
+
+
+# -------------- Gmail integration (IMAP / SMTP via App Password) --------------
+@api.get("/integrations/gmail/status")
+async def gmail_status(user=Depends(get_user)):
+    acct = await db.gmail_accounts.find_one({"user_id": user["id"]}, {"_id": 0, "app_password": 0})
+    return {"connected": bool(acct), "account": acct}
+
+
+@api.post("/integrations/gmail/connect")
+async def gmail_connect(d: GmailConnectIn, user=Depends(get_user)):
+    ok, msg = await asyncio.to_thread(gmail_service.test_credentials, d.email, d.app_password)
+    if not ok:
+        raise HTTPException(400, f"Gmail authentication failed: {msg}")
+    await db.gmail_accounts.update_one(
+        {"user_id": user["id"]},
+        {"$set": {
+            "user_id": user["id"],
+            "email": d.email,
+            "app_password": d.app_password,
+            "connected_at": now_iso(),
+        }},
+        upsert=True,
+    )
+    return {"connected": True, "email": d.email}
+
+
+@api.delete("/integrations/gmail/disconnect")
+async def gmail_disconnect(user=Depends(get_user)):
+    await db.gmail_accounts.delete_one({"user_id": user["id"]})
+    return {"connected": False}
+
+
+@api.post("/integrations/gmail/sync")
+async def gmail_sync(d: GmailSyncIn, user=Depends(get_user)):
+    acct = await db.gmail_accounts.find_one({"user_id": user["id"]})
+    if not acct:
+        raise HTTPException(400, "Gmail not connected")
+    try:
+        fetched = await asyncio.to_thread(
+            gmail_service.fetch_recent, acct["email"], acct["app_password"], min(max(d.limit, 1), 100)
+        )
+    except Exception as e:
+        log.exception("gmail sync failed")
+        raise HTTPException(500, f"Gmail sync failed: {e}")
+
+    inserted = 0
+    updated = 0
+    for em in fetched:
+        # Parse attachments for text extraction (PDF + plain)
+        parsed_attachments = []
+        for a in em.get("attachments", []):
+            text = ""
+            mime = (a.get("mime") or "").lower()
+            cb64 = a.get("content_b64") or ""
+            if cb64:
+                if "pdf" in mime:
+                    text = await asyncio.to_thread(gmail_service.extract_pdf_text, cb64)
+                elif "text/" in mime or (a.get("filename", "").lower().endswith((".txt", ".csv", ".md"))):
+                    try:
+                        import base64 as _b
+                        text = _b.b64decode(cb64).decode("utf-8", errors="replace")[:50000]
+                    except Exception:
+                        text = ""
+            parsed_attachments.append({
+                "filename": a.get("filename"),
+                "mime": a.get("mime"),
+                "size": a.get("size"),
+                "extracted_text": text[:50000],
+            })
+
+        existing = await db.emails.find_one({"user_id": user["id"], "gmail_uid": em["gmail_uid"]})
+        if existing:
+            await db.emails.update_one(
+                {"id": existing["id"]},
+                {"$set": {
+                    "subject": em["subject"], "body": em["body"],
+                    "attachments": parsed_attachments,
+                }},
+            )
+            updated += 1
+        else:
+            doc = {
+                "id": str(uuid.uuid4()),
+                "user_id": user["id"],
+                "gmail_uid": em["gmail_uid"],
+                "message_id": em.get("message_id"),
+                "from_email": em["from_email"],
+                "from_name": em["from_name"],
+                "to_email": em["to_email"],
+                "to_name": em.get("to_name", ""),
+                "subject": em["subject"],
+                "body": em["body"],
+                "folder": "inbox",
+                "read": False,
+                "flagged": False,
+                "sentiment": None,
+                "urgency": None,
+                "category": None,
+                "ai_summary": None,
+                "received_at": em["received_at"],
+                "sent_at": None,
+                "attachments": parsed_attachments,
+                "source": "gmail",
+            }
+            await db.emails.insert_one(doc)
+            inserted += 1
+    return {"fetched": len(fetched), "inserted": inserted, "updated": updated}
+
+
+# -------------- Attachment upload (RAG ingestion for outgoing/draft emails) --------------
+@api.post("/emails/{eid}/attachments")
+async def upload_attachment(eid: str, file: UploadFile = File(...), user=Depends(get_user)):
+    e = await db.emails.find_one({"id": eid, "user_id": user["id"]}, {"_id": 0})
+    if not e:
+        raise HTTPException(404, "Email not found")
+    raw = await file.read()
+    import base64 as _b
+    cb64 = _b.b64encode(raw).decode("ascii") if len(raw) < 10_000_000 else ""
+    mime = (file.content_type or "").lower()
+    text = ""
+    if "pdf" in mime:
+        text = await asyncio.to_thread(gmail_service.extract_pdf_text, cb64)
+    elif "text/" in mime or (file.filename or "").lower().endswith((".txt", ".csv", ".md")):
+        try:
+            text = raw.decode("utf-8", errors="replace")[:50000]
+        except Exception:
+            text = ""
+    attach = {
+        "filename": file.filename,
+        "mime": file.content_type,
+        "size": len(raw),
+        "extracted_text": text[:50000],
+    }
+    await db.emails.update_one({"id": eid}, {"$push": {"attachments": attach}})
+    return {"ok": True, "attachment": {**attach, "has_text": bool(text)}}
 
 
 # -------------- Health --------------

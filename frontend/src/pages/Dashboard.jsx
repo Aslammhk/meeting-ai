@@ -8,6 +8,7 @@ import CalendarView from "../components/CalendarView";
 import FinanceView from "../components/FinanceView";
 import RagView from "../components/RagView";
 import AgenticView from "../components/AgenticView";
+import SettingsView from "../components/SettingsView";
 
 export default function Dashboard() {
   const [view, setView] = useState("inbox");
@@ -84,6 +85,7 @@ export default function Dashboard() {
       {view === "finance" && <FinanceView />}
       {view === "rag" && <RagView selectedIds={selectedIds} />}
       {view === "agentic" && <AgenticView selectedIds={selectedIds} emails={emails} />}
+      {view === "settings" && <SettingsView onSynced={fetchEmails} />}
       <ComposeModal
         open={composeOpen}
         onClose={() => setComposeOpen(false)}

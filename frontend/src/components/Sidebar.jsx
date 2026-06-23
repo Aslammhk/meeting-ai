@@ -1,4 +1,4 @@
-import { Inbox, Calendar, BarChart3, Search, Sparkles, LogOut, Send, Star } from "lucide-react";
+import { Inbox, Calendar, BarChart3, Search, Sparkles, LogOut, Send, Star, Settings } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 
 const NAV = [
@@ -7,6 +7,7 @@ const NAV = [
   { id: "finance", label: "Finance", icon: BarChart3 },
   { id: "rag", label: "Ask Inbox", icon: Search },
   { id: "agentic", label: "Agentic", icon: Sparkles },
+  { id: "settings", label: "Settings", icon: Settings },
 ];
 
 export default function Sidebar({ view, setView }) {

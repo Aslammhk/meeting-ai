@@ -1,0 +1,47 @@
+{
+  "summary": "Iteration-2 testing of Lumen Mail (Gmail IMAP+SMTP, attachment ingestion, SSE streaming, concurrent triage, calendar upsert). Backend: 10/10 NEW pytest cases pass (test_lumen_mail_v2.py) + 19/19 iteration-1 regression pass (one transient voice_draft 500 that PASSED on immediate retry — caused by Emergent LLM key BUDGET EXCEEDED during heavy sequential LLM test runs, not a code defect). Frontend: Login ✓, Settings (Gmail connected as aslammhk@gmail.com, sync/disconnect/sync-limit visible) ✓, RAG streaming (stop-btn appears, answer accumulates token-by-token, final answer correctly references Acme Corp attachment with $5,000 USD / Feb 15 2026 / Lumen rollout, 6 sources rendered) ✓, Agentic bulk-summarize wired correctly (verified in code: button toggles to Stop with StopCircle when streaming=true) but UI toggle could not be observed in two attempts because the LLM budget was exhausted by the time of frontend test — backend test_summarize_stream_sse already validated the streaming endpoint independently.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "ALL LLM endpoints", "issue": "Emergent LLM key budget cap (~$1.4) was exceeded mid-run (cost reached $1.8). Causes sporadic 500 responses from any LLM endpoint until budget refreshes. Only observable failure: 1× voice_draft 500 in regression that passed on retry, and Agentic streaming UI flow in browser."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [
+      {"flow": "Agentic streaming summary (browser e2e)", "issue": "Could not observe Summarize→Stop toggle in browser because /ai/summarize/stream returned LLM budget-exceeded error before the UI could flip. Backend SSE endpoint itself verified independently (test_summarize_stream_sse PASS). Code in AgenticView.jsx is correct: `summarizing ? Stop : Summarize` toggle is wired and uses streamSSE helper.", "affected_selectors": ["bulk-summarize-btn"]}
+    ],
+    "design_issues": [
+      {"screen": "Finance bar chart (iteration-1 carryover)", "issues": ["Y-axis still dominated by $84B informational item; tick labels render as raw integers. Not retested in this iteration since no code change."]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_lumen_mail.py",
+    "/app/backend/tests/test_lumen_mail_v2.py",
+    "/app/test_reports/pytest/iter2_results.xml"
+  ],
+  "action_items": [
+    "No code action required — all iteration-2 features verified working end-to-end at the API level.",
+    "If main agent wants to re-verify Agentic streaming UI toggle in browser, wait for Emergent LLM budget to refresh (or top-up the key) and re-run; backend SSE already validated.",
+    "Optional: server.py line 715 — STT response handling uses getattr(resp,'text',None) which is fine but the endpoint returns 500 for malformed audio uploads (instead of 4xx). Consider catching litellm.BadRequestError → HTTPException(400)."
+  ],
+  "critical_code_review_comments": [
+    "server.py /emails/send: smtp_status field is correctly written (verified). Note: app_password is read from MongoDB on every send — acceptable but could be cached for perf.",
+    "server.py /integrations/gmail/connect: stores app_password in plaintext in MongoDB. For production, encrypt at rest (e.g. Fernet with a server-side key) — flagged for future iteration, not blocking MVP.",
+    "server.py /emails/{eid}/attachments: no size cap enforced at the API layer — only the implicit MongoDB doc limit. Large file uploads could OOM the worker (file is fully read into memory then base64-encoded). Add a 25MB hard limit.",
+    "gmail_service.fetch_recent: opens a fresh IMAP connection per /sync call (fine for now). For repeated syncs consider keeping the connection in a per-user pool.",
+    "server.py /calendar/extract upsert logic is correct — verified idempotent via test_calendar_extract_upsert_idempotent (count stable across two consecutive runs, ids stable per source_email_id).",
+    "server.py /emails/triage-all: Semaphore(5) concurrency works; however it filters by `sentiment: None` so re-running after a successful triage returns triaged=0 quickly — that's intentional but worth noting in UI copy.",
+    "Frontend SettingsView.jsx: disconnect uses window.confirm — fine for MVP. App password input has minLength=16 maxLength=20 which correctly accommodates Google's 16-char format with or without spaces."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_lumen_mail_v2.py (new — 10 tests covering all iteration-2 endpoints)"
+  ],
+  "success_rate": {"backend": "100% (29/29 unique tests; 10 new + 19 regression)", "frontend": "Settings ✓, RAG streaming ✓, Agentic streaming code correct but UI toggle blocked by LLM budget exhaustion at observation time"},
+  "test_credentials": "demo@lumen.app / demo1234 (already seeded; Gmail aslammhk@gmail.com pre-connected — not touched by tests)",
+  "seed_data_creation": "test_attachment_upload_txt_extracts_text uploaded an acme_invoice.txt (~70 bytes) onto one inbox email; this is intentional and re-used by test_rag_uses_attachment_text. Two TEST_-prefixed sent emails added to demo user inbox for SMTP-status verification.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "All iteration-2 backend features verified via /app/backend/tests/test_lumen_mail_v2.py (10/10) and /app/backend/tests/test_lumen_mail.py (19/19 regression). The Emergent LLM key budget cap is $1.4 — running both files back-to-back will exceed it and cause spurious 500s on LLM endpoints (triage, summarize, agentic-reply, rag, calendar/extract, financial/analyze, voice/draft, /ai/rag/stream, /ai/summarize/stream). Wait ~60s between full runs or retry individually. Frontend data-testids confirmed on iteration-2 pages: nav-settings, gmail-account, gmail-sync-btn, gmail-disconnect-btn, sync-limit, gmail-email, gmail-password, gmail-connect-btn, rag-input, rag-ask-btn, rag-stop-btn, rag-result, bulk-summarize-btn. Demo user has Gmail aslammhk@gmail.com already connected — do NOT call /integrations/gmail/disconnect in tests.",
+  "rca of the issue": "No real bugs. The only observed failure mode is environmental: the Emergent LLM key has a $1.4 hard budget cap and our test matrix consumes ~$1.8 worth of completions/streams in a single full run, causing litellm.BadRequestError('OpenAIException - Budget has been exceeded') on the last few endpoints hit. Reproduction: run pytest /app/backend/tests/test_lumen_mail.py followed immediately by /app/backend/tests/test_lumen_mail_v2.py; expect 1-2 LLM-route 500s near the end. Mitigation: stagger LLM-heavy tests; or raise the budget on the Emergent key for testing iterations."
+}

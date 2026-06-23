@@ -1,23 +1,31 @@
-import { useState } from "react";
-import { api } from "../lib/api";
+import { useState, useRef } from "react";
+import { streamSSE } from "../lib/sse";
 import { Button } from "./ui/button";
-import { Search, Loader2, Sparkles } from "lucide-react";
+import { Search, Loader2, Sparkles, StopCircle } from "lucide-react";
 import { toast } from "sonner";
 
 export default function RagView({ selectedIds }) {
   const [query, setQuery] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState(null);
+  const [streaming, setStreaming] = useState(false);
+  const [answer, setAnswer] = useState("");
+  const [sources, setSources] = useState([]);
+  const abortRef = useRef(null);
 
-  const ask = async () => {
+  const ask = () => {
     if (!query.trim()) return;
-    setLoading(true);
-    try {
-      const r = await api.post("/ai/rag", { query, email_ids: selectedIds.length ? selectedIds : null });
-      setResult(r.data);
-    } catch (e) { toast.error("RAG query failed"); }
-    finally { setLoading(false); }
+    setStreaming(true); setAnswer(""); setSources([]);
+    abortRef.current = streamSSE(
+      "/ai/rag/stream",
+      { query, email_ids: selectedIds.length ? selectedIds : null },
+      {
+        onMeta: (m) => { if (m?.sources) setSources(m.sources); },
+        onDelta: (t) => setAnswer((p) => p + t),
+        onDone: () => setStreaming(false),
+        onError: (e) => { toast.error("RAG failed: " + e.message); setStreaming(false); },
+      },
+    );
   };
+  const stop = () => { abortRef.current && abortRef.current(); setStreaming(false); };
 
   const examples = [
     "Which invoices are due this month and how much in total?",
@@ -29,7 +37,7 @@ export default function RagView({ selectedIds }) {
   return (
     <div className="flex-1 overflow-y-auto scroll-thin">
       <div className="px-8 py-6 border-b border-gray-200">
-        <div className="text-xs tracking-wider-xs uppercase text-zinc-500">RAG · Retrieval Augmented Generation</div>
+        <div className="text-xs tracking-wider-xs uppercase text-zinc-500">RAG · Streaming</div>
         <h1 className="font-heading text-3xl font-bold mt-1">Ask your Inbox</h1>
         <p className="text-sm text-zinc-500 mt-1">
           {selectedIds.length > 0
@@ -44,17 +52,23 @@ export default function RagView({ selectedIds }) {
             data-testid="rag-input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && ask()}
+            onKeyDown={(e) => e.key === "Enter" && !streaming && ask()}
             placeholder="Ask anything about your inbox…"
-            className="flex-1 border border-gray-300 px-4 py-3 text-sm focus:outline-none focus:border-black rounded-none"
+            disabled={streaming}
+            className="flex-1 border border-gray-300 px-4 py-3 text-sm focus:outline-none focus:border-black rounded-none disabled:bg-gray-50"
           />
-          <Button data-testid="rag-ask-btn" onClick={ask} disabled={loading || !query.trim()} className="rounded-none bg-black hover:bg-zinc-800 text-white flex items-center gap-2 px-5">
-            {loading ? <Loader2 size={14} className="animate-spin" /> : <Search size={14} />}
-            Ask
-          </Button>
+          {streaming ? (
+            <Button data-testid="rag-stop-btn" onClick={stop} className="rounded-none bg-red-600 hover:bg-red-700 text-white flex items-center gap-2 px-5">
+              <StopCircle size={14} /> Stop
+            </Button>
+          ) : (
+            <Button data-testid="rag-ask-btn" onClick={ask} disabled={!query.trim()} className="rounded-none bg-black hover:bg-zinc-800 text-white flex items-center gap-2 px-5">
+              <Search size={14} /> Ask
+            </Button>
+          )}
         </div>
 
-        {!result && (
+        {!answer && !streaming && (
           <div className="space-y-2">
             <div className="text-[10px] tracking-wider-xs uppercase text-zinc-500">Try</div>
             <div className="grid sm:grid-cols-2 gap-2">
@@ -67,17 +81,20 @@ export default function RagView({ selectedIds }) {
           </div>
         )}
 
-        {result && (
+        {(answer || streaming) && (
           <div data-testid="rag-result" className="space-y-4">
             <div className="border-l-2 border-ikb bg-gray-50 px-4 py-3">
-              <div className="text-[10px] tracking-wider-xs uppercase text-ikb mb-1">Answer</div>
-              <div className="text-sm text-zinc-800 whitespace-pre-wrap">{result.answer}</div>
+              <div className="text-[10px] tracking-wider-xs uppercase text-ikb mb-1 flex items-center gap-2">
+                Answer
+                {streaming && <Loader2 size={10} className="animate-spin" />}
+              </div>
+              <div className="text-sm text-zinc-800 whitespace-pre-wrap min-h-[1.25rem]">{answer}<span className={streaming ? "inline-block w-2 h-4 bg-black align-middle animate-pulse ml-0.5" : "hidden"} /></div>
             </div>
-            {result.sources?.length > 0 && (
+            {sources.length > 0 && (
               <div>
                 <div className="text-[10px] tracking-wider-xs uppercase text-zinc-500 mb-2">Sources</div>
                 <div className="space-y-1.5">
-                  {result.sources.map((s, i) => (
+                  {sources.map((s, i) => (
                     <div key={s.id} className="flex gap-3 text-xs border border-gray-200 px-3 py-2">
                       <span className="font-mono-data text-zinc-500">[{i + 1}]</span>
                       <span className="font-medium">{s.from}</span>
