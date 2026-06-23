@@ -20,7 +20,17 @@ export default function FinanceView() {
   };
 
   const items = data?.line_items || [];
-  const chartData = items.filter(i => typeof i.amount === "number").map(i => ({ name: (i.label || "").slice(0, 18), amount: i.amount, category: i.category }));
+  const fmtCompact = (n) => {
+    const abs = Math.abs(n);
+    if (abs >= 1e9) return `$${(n / 1e9).toFixed(1)}B`;
+    if (abs >= 1e6) return `$${(n / 1e6).toFixed(1)}M`;
+    if (abs >= 1e3) return `$${(n / 1e3).toFixed(1)}K`;
+    return `$${n}`;
+  };
+  // Chart: exclude very-large informational items (e.g. market sector spend) so bars are readable
+  const chartData = items
+    .filter(i => typeof i.amount === "number" && i.category !== "informational" && i.amount < 1e8)
+    .map(i => ({ name: (i.label || "").slice(0, 18), amount: i.amount, category: i.category }));
   const colors = { invoice: "#0A0A0A", expense: "#FF3B30", revenue: "#34C759", portfolio: "#002FA7" };
 
   return (
@@ -79,8 +89,8 @@ export default function FinanceView() {
                 <ResponsiveContainer width="100%" height={260}>
                   <BarChart data={chartData}>
                     <XAxis dataKey="name" tick={{ fontSize: 10, fontFamily: "JetBrains Mono" }} />
-                    <YAxis tick={{ fontSize: 10, fontFamily: "JetBrains Mono" }} />
-                    <Tooltip />
+                    <YAxis tick={{ fontSize: 10, fontFamily: "JetBrains Mono" }} tickFormatter={fmtCompact} />
+                    <Tooltip formatter={(v) => fmtCompact(v)} />
                     <Bar dataKey="amount">
                       {chartData.map((d, i) => <Cell key={i} fill={colors[d.category] || "#0A0A0A"} />)}
                     </Bar>
